@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Website Tech Detector</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--tx:#1c1e21;--mu:#667085;--bd:#e4e7ec;--ac:#2563eb}
+@media(prefers-color-scheme:dark){:root{--bg:#111318;--card:#1b1e25;--tx:#e8eaee;--mu:#9aa3b2;--bd:#2c313b;--ac:#6ea0ff}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.55 system-ui,"Noto Sans Bengali",sans-serif}
+.w{max-width:820px;margin:0 auto;padding:24px 16px 60px}
+h1{font-size:22px;margin:0 0 4px}.sub{color:var(--mu);margin:0 0 18px}
+form{display:flex;gap:8px;flex-wrap:wrap}
+input[type=text],input[type=url]{flex:1;min-width:220px;padding:12px 14px;border-radius:10px;border:1px solid var(--bd);background:var(--card);color:var(--tx);font-size:16px}
+button{padding:12px 20px;border:0;border-radius:10px;background:var(--ac);color:#fff;font-size:16px;cursor:pointer}
+button:disabled{opacity:.6}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:16px 18px;margin-top:16px}
+.badge{display:inline-block;padding:3px 10px;border-radius:99px;font-size:13px;font-weight:600;color:#fff}
+.dynamic{background:#d97706}.static{background:#16a34a}.spa,.hybrid{background:#7c3aed}
+.k{color:var(--mu);font-size:13px;margin-top:10px;word-break:break-all}.big{font-size:19px;font-weight:600;margin:8px 0 2px}
+.cat{font-size:13px;color:var(--mu);text-transform:uppercase;letter-spacing:.04em;margin:14px 0 6px}
+.t{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-top:1px solid var(--bd)}
+.t small{color:var(--mu);display:block;word-break:break-all}
+.bar{width:90px;height:6px;border-radius:99px;background:var(--bd);overflow:hidden;margin-top:8px}.bar i{display:block;height:100%;background:var(--ac)}
+.err{color:#dc2626}ul{margin:6px 0 0;padding-left:20px}.n{color:var(--mu);font-size:13px;margin-top:18px}
+details{margin-top:14px}summary{cursor:pointer;color:var(--mu);font-size:14px}
+.row{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center}.row label{font-size:14px;color:var(--mu)}
+</style>
+</head>
+<body>
+<div class="w">
+  <h1>🔎 Website Tech Detector</h1>
+  <p class="sub">লিংক দিন — Static না Dynamic, WordPress না কাস্টম কোড, আর কোন কোন টেকনোলজি আছে দেখুন।</p>
+
+  <form id="f">
+    <input id="u" type="text" placeholder="https://example.com" autocomplete="off" autofocus>
+    <button id="b" type="submit">স্ক্যান করুন</button>
+  </form>
+
+  <details>
+    <summary>⚙ সেটিংস (Cloudflare Worker প্রক্সি, বাড়তি পরীক্ষা)</summary>
+    <div class="row">
+      <input id="wk" type="url" placeholder="https://your-worker.your-name.workers.dev  (ঐচ্ছিক, নির্ভুলতা বাড়ায়)">
+    </div>
+    <div class="row">
+      <label><input id="pr" type="checkbox" checked> বাড়তি URL পরীক্ষা (wp-json, wp-login ইত্যাদি)</label>
+    </div>
+  </details>
+
+  <div id="out"></div>
+  <p class="n">এটা লক্ষণ দেখে অনুমান করে; Cloudflare/প্রক্সির পেছনের ব্যাকএন্ড বা পুরো-JS সাইটে ১০০% নিশ্চিত নাও হতে পারে। প্রতিটি রেজাল্টের নিচে প্রমাণ দেওয়া আছে। শুধু নিজের বা অনুমতিপ্রাপ্ত সাইটে বাড়তি পরীক্ষা ব্যবহার করুন।</p>
+</div>
+
+<script src="detector.js"></script>
+<script>
+/* নিজের Cloudflare Worker URL এখানে বসিয়ে দিলে সবার জন্য ডিফল্ট হবে (ফাঁকা রাখলে পাবলিক প্রক্সি ব্যবহার হবে) */
+const WORKER_URL = "";
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const CONF = {high:"উচ্চ", medium:"মাঝারি", low:"কম"};
+const KIND = {dynamic:"Dynamic", static:"Static", spa:"Dynamic (SPA)", hybrid:"Dynamic / Hybrid"};
+try { $("wk").value = localStorage.getItem("td_worker") || ""; } catch (e) {}
+
+function normalize(u) {
+  u = u.trim();
+  if (!u) throw new Error("একটা লিংক দিন");
+  if (!/^https?:\/\//i.test(u)) u = "https://" + u;
+  try { new URL(u); } catch (e) { throw new Error("লিংকটা ঠিক নেই"); }
+  return u;
+}
+
+async function timedFetch(url, ms) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms || 20000);
+  try { return await fetch(url, { signal: c.signal }); } finally { clearTimeout(t); }
+}
+
+/* রিটার্ন: {status, final_url, headers, cookies, body, limited} */
+async function viaWorker(worker, url) {
+  const r = await timedFetch(worker.replace(/\/+$/, "") + "/?url=" + encodeURIComponent(url));
+  const d = await r.json();
+  if (d.error) throw new Error(d.error);
+  d.limited = false;
+  return d;
+}
+async function viaPublic(url) {
+  const errs = [];
+  try {
+    const r = await timedFetch("https://api.allorigins.win/get?url=" + encodeURIComponent(url));
+    const d = await r.json();
+    if (d && typeof d.contents === "string") {
+      const st = d.status || {};
+      return { status: st.http_code || 200, final_url: st.url || url, headers: [], cookies: [], body: d.contents, limited: true };
+    }
+  } catch (e) { errs.push(e.message); }
+  try {
+    const r = await timedFetch("https://api.codetabs.com/v1/proxy?quest=" + encodeURIComponent(url));
+    const body = await r.text();
+    return { status: r.status, final_url: url, headers: [], cookies: [], body: body, limited: true };
+  } catch (e) { errs.push(e.message); }
+  throw new Error("পাবলিক প্রক্সি কাজ করছে না (" + errs.join("; ") + "). নিজের Cloudflare Worker যোগ করুন।");
+}
+async function getPage(worker, url) {
+  return worker ? viaWorker(worker, url) : viaPublic(url);
+}
+
+async function runProbes(worker, base) {
+  const root = new URL(base).origin;
+  const keys = Object.keys(TechDetector.PROBES);
+  const res = await Promise.all(keys.map(async k => {
+    try {
+      const p = TechDetector.PROBES[k];
+      const x = await getPage(worker, root + p.path);
+      return p.check({ status: x.status, body: x.body || "" }) ? k : null;
+    } catch (e) { return null; }
+  }));
+  return res.filter(Boolean);
+}
+
+function render(d) {
+  const v = d.verdict;
+  let h = '<div class="card"><span class="badge ' + esc(v.kind) + '">' + esc(KIND[v.kind] || v.kind) + '</span>';
+  h += '<div class="big">' + esc(v.label) + '</div><div>' + esc(v.built_with) + '</div>';
+  h += '<div class="k">নিশ্চয়তা: ' + esc(CONF[v.confidence]) + ' (' + esc(v.confidence_pct) + '%) · HTTP ' + esc(d.status) + ' · ' + esc(d.final_url) + '</div>';
+  if (d.title) h += '<div class="k">Title: ' + esc(d.title) + '</div>';
+  h += '<ul>' + v.reasons.map(x => '<li>' + esc(x) + '</li>').join('') + '</ul></div>';
+  h += '<div class="card"><b>ডিটেক্ট করা টেকনোলজি</b>';
+  let cur = null;
+  d.technologies.forEach(t => {
+    if (t.category !== cur) { cur = t.category; h += '<div class="cat">' + esc(cur) + '</div>'; }
+    h += '<div class="t"><div><b>' + esc(t.name) + '</b> ' + esc(t.version || '') +
+      '<small>' + t.evidence.slice(0, 2).map(esc).join('<br>') + '</small></div>' +
+      '<div style="text-align:right">' + t.confidence + '%<div class="bar"><i style="width:' + t.confidence + '%"></i></div></div></div>';
+  });
+  if (!d.technologies.length) h += '<p>কিছু পাওয়া যায়নি।</p>';
+  $("out").innerHTML = h + '</div>';
+}
+
+$("f").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("b").disabled = true;
+  try {
+    const url = normalize($("u").value);
+    const worker = ($("wk").value.trim() || WORKER_URL).trim();
+    try { localStorage.setItem("td_worker", $("wk").value.trim()); } catch (x) {}
+    $("out").innerHTML = '<div class="card">স্ক্যান হচ্ছে…</div>';
+    const page = await getPage(worker, url);
+    const probes = $("pr").checked ? await runProbes(worker, page.final_url || url) : [];
+    render(TechDetector.analyze(page, probes, page.limited));
+  } catch (err) {
+    $("out").innerHTML = '<div class="card err">' + esc(err.message || err) + '</div>';
+  }
+  $("b").disabled = false;
+});
+</script>
+</body>
+</html>
